@@ -10,11 +10,40 @@ import com.k_int.web.toolkit.refdata.RefdataValue
 import grails.gorm.multitenancy.CurrentTenant
 import grails.gorm.transactions.Transactional
 import org.grails.web.json.JSONObject
+import org.olf.licenses.events.LicenseAmendmentEventService
 
 @CurrentTenant
 class LicenseAmendmentController extends AccessPolicyAwareController<LicenseAmendment> {
+
+  LicenseAmendmentEventService licenseAmendmentEventService
+
   LicenseAmendmentController() {
     super(LicenseAmendment)
+  }
+
+  /**
+   * Wraps {@code super.update()} to publish a Kafka UPDATE domain event, as
+   * {@code LicenseController.update()} does for amendments edited through the
+   * parent license. The UI saves amendment tags through this endpoint.
+   */
+  @Transactional
+  def update() {
+    Map<String, Object> oldSnapshot =
+      licenseAmendmentEventService.captureSnapshotAndDiscard(LicenseAmendment.get(params.id))
+
+    super.update()
+
+    if (oldSnapshot == null) return
+    if (response.status < 200 || response.status >= 300) return
+
+    Map<String, Object> newSnapshot =
+      licenseAmendmentEventService.captureSnapshotAndDiscard(LicenseAmendment.get(params.id))
+
+    // Skips the event when nothing but lastUpdated differs.
+    licenseAmendmentEventService.publishUpdates(
+      [(params.id as String): oldSnapshot],
+      [(params.id as String): newSnapshot]
+    )
   }
 
   private static final Map<String, List<String>> CLONE_GROUPING = [    

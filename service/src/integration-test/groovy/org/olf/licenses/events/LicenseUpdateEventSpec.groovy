@@ -148,6 +148,39 @@ class LicenseUpdateEventSpec extends LicenseEventBaseSpec {
             }.isEmpty()
     }
 
+    void 'changing only an org role note emits one UPDATE per change'() {
+        given: 'a license whose org has a role without a note'
+            def created = doPost('/licenses/licenses', [
+                name     : "kafka-role-note-${System.currentTimeMillis()}".toString(),
+                status   : 'Active',
+                type     : 'Local',
+                startDate: '2019-01-01',
+                orgs     : [[
+                    org  : [name: 'Role Note Org', orgsUuid: UUID.randomUUID().toString()],
+                    roles: [[role: 'Licensor']]
+                ]]
+            ])
+            def org = (created.orgs as List)[0]
+            def role = (org.roles as List)[0]
+            long snapshotTs = System.currentTimeMillis()
+
+        when: 'we add the note, then edit it'
+            ['first note', 'second note'].each { String note ->
+                doPut("/licenses/licenses/${created.id}", [
+                    orgs: [[id: org.id, roles: [[id: role.id, note: note]]]]
+                ])
+            }
+            List<Map> updates = pollForEvents(topicFor('license'), Integer.MAX_VALUE, 6_000L).findAll {
+                (it.eventTs as long) >= snapshotTs && it.type == 'UPDATE' && it.new?.id == created.id
+            }
+
+        then: 'both sides of each UPDATE carry the role note'
+            updates.collect { [it.old.orgs[0].roles[0].note, it.new.orgs[0].roles[0].note] } == [
+                [null, 'first note'],
+                ['first note', 'second note']
+            ]
+    }
+
     private Map pollForUpdateEvent(String topic, String licenseId, long timeoutMs = 15_000L) {
         long deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
