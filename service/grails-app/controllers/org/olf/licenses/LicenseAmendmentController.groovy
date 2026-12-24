@@ -11,11 +11,14 @@ import grails.gorm.multitenancy.CurrentTenant
 import grails.gorm.transactions.Transactional
 import org.grails.web.json.JSONObject
 import org.olf.licenses.events.LicenseAmendmentEventService
+import org.olf.licenses.events.LicenseEventService
+import org.olf.licenses.events.LicenseSnapshotBuilder
 
 @CurrentTenant
 class LicenseAmendmentController extends AccessPolicyAwareController<LicenseAmendment> {
 
   LicenseAmendmentEventService licenseAmendmentEventService
+  LicenseEventService licenseEventService
 
   LicenseAmendmentController() {
     super(LicenseAmendment)
@@ -92,7 +95,10 @@ class LicenseAmendmentController extends AccessPolicyAwareController<LicenseAmen
       }
 
         log.debug "Attempting to clone amendment ${amendmentId} using props ${props}"
-        LicenseAmendment instance = queryForResource(amendmentId).clone(props)
+        LicenseAmendment source = queryForResource(amendmentId)
+        // Not discarded: the clone references this license as its owner.
+        Map<String, Object> oldLicense = LicenseSnapshotBuilder.snapshot(source.owner)
+        LicenseAmendment instance = source.clone(props)
 
         instance.save()
       if (instance.hasErrors()) {
@@ -100,6 +106,12 @@ class LicenseAmendmentController extends AccessPolicyAwareController<LicenseAmen
         respond instance.errors, view:'edit' // STATUS CODE 422 automatically when errors rendered.
         return
       }
+
+      Map<String, Object> newLicense = oldLicense + [
+        amendments: (oldLicense.amendments + [[id: instance.id]]).sort { it.id }
+      ]
+      licenseEventService.publishUpdate(oldLicense, newLicense)
+
       respond instance, [status: OK]
       return
     }
