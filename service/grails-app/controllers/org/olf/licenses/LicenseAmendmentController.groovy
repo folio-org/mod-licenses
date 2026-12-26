@@ -10,11 +10,43 @@ import com.k_int.web.toolkit.refdata.RefdataValue
 import grails.gorm.multitenancy.CurrentTenant
 import grails.gorm.transactions.Transactional
 import org.grails.web.json.JSONObject
+import org.olf.licenses.events.LicenseAmendmentEventService
+import org.olf.licenses.events.LicenseEventService
+import org.olf.licenses.events.LicenseSnapshotBuilder
 
 @CurrentTenant
 class LicenseAmendmentController extends AccessPolicyAwareController<LicenseAmendment> {
+
+  LicenseAmendmentEventService licenseAmendmentEventService
+  LicenseEventService licenseEventService
+
   LicenseAmendmentController() {
     super(LicenseAmendment)
+  }
+
+  /**
+   * Wraps {@code super.update()} to publish a Kafka UPDATE domain event, as
+   * {@code LicenseController.update()} does for amendments edited through the
+   * parent license. The UI saves amendment tags through this endpoint.
+   */
+  @Transactional
+  def update() {
+    Map<String, Object> oldSnapshot =
+      licenseAmendmentEventService.captureSnapshotAndDiscard(LicenseAmendment.get(params.id))
+
+    super.update()
+
+    if (oldSnapshot == null) return
+    if (response.status < 200 || response.status >= 300) return
+
+    Map<String, Object> newSnapshot =
+      licenseAmendmentEventService.captureSnapshotAndDiscard(LicenseAmendment.get(params.id))
+
+    // Skips the event when nothing but lastUpdated differs.
+    licenseAmendmentEventService.publishUpdates(
+      [(params.id as String): oldSnapshot],
+      [(params.id as String): newSnapshot]
+    )
   }
 
   private static final Map<String, List<String>> CLONE_GROUPING = [    
@@ -63,7 +95,10 @@ class LicenseAmendmentController extends AccessPolicyAwareController<LicenseAmen
       }
 
         log.debug "Attempting to clone amendment ${amendmentId} using props ${props}"
-        LicenseAmendment instance = queryForResource(amendmentId).clone(props)
+        LicenseAmendment source = queryForResource(amendmentId)
+        // Not discarded: the clone references this license as its owner.
+        Map<String, Object> oldLicense = LicenseSnapshotBuilder.snapshot(source.owner)
+        LicenseAmendment instance = source.clone(props)
 
         instance.save()
       if (instance.hasErrors()) {
@@ -71,6 +106,12 @@ class LicenseAmendmentController extends AccessPolicyAwareController<LicenseAmen
         respond instance.errors, view:'edit' // STATUS CODE 422 automatically when errors rendered.
         return
       }
+
+      Map<String, Object> newLicense = oldLicense + [
+        amendments: (oldLicense.amendments + [[id: instance.id]]).sort { it.id }
+      ]
+      licenseEventService.publishUpdate(oldLicense, newLicense)
+
       respond instance, [status: OK]
       return
     }

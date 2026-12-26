@@ -2,6 +2,7 @@ package org.olf.licenses.events
 
 import grails.testing.mixin.integration.Integration
 import groovy.util.logging.Slf4j
+import groovyx.net.http.HttpException
 import spock.lang.Stepwise
 
 /**
@@ -145,42 +146,121 @@ class AmendmentUpdateEventSpec extends LicenseEventBaseSpec {
             }.isEmpty()
     }
 
-    void 'PUT /licenses/amendments/{id} emits no UPDATE event'() {
+    void 'PUT /licenses/amendments/{id} emits exactly one amendment UPDATE and no license UPDATE'() {
         given: 'a license carrying one amendment'
-            String licenseName = "kafka-am-direct-put-${System.currentTimeMillis()}".toString()
-            def license = doPost('/licenses/licenses', [
-                name     : licenseName,
-                status   : 'Active',
-                type     : 'Local',
-                startDate: '2019-01-01'
-            ])
-            def withAmendment = doPut("/licenses/licenses/${license.id}", [
-                amendments: [[
-                    name     : "amendment-direct-${System.currentTimeMillis()}".toString(),
-                    status   : 'Active',
-                    startDate: '2020-01-01'
-                ]]
-            ])
-            String amendmentId = (withAmendment.amendments as List)[0].id
-
-        when: 'we snapshot the topic then PUT the amendment endpoint directly'
-            String topic = topicFor('amendment')
+            Map ids = createLicenseWithAmendment('direct-put')
             long snapshotTs = System.currentTimeMillis()
-            String directName = "renamed-directly-${System.currentTimeMillis()}".toString()
-            def updated = doPut("/licenses/amendments/${amendmentId}", [name: directName])
 
-        then: 'the rename itself succeeded — only the event is suppressed'
+        when: 'we PUT the amendment endpoint directly'
+            String directName = "renamed-directly-${snapshotTs}".toString()
+            def updated = doPut("/licenses/amendments/${ids.amendment}", [name: directName])
+
+        then: 'the rename succeeded'
             updated?.name == directName
 
-        when: 'we drain the amendment topic for a few seconds'
-            List<Map> events = pollForEvents(topic, Integer.MAX_VALUE, 6_000L)
+        when: 'we drain both topics'
+            List<Map> amendmentUpdates = updatesSince('amendment', ids.amendment as String, snapshotTs)
+            List<Map> licenseUpdates = updatesSince('license', ids.license as String, snapshotTs)
 
-        then: 'no UPDATE event was published for it'
-            events.findAll {
-                (it.eventTs as long) >= snapshotTs &&
-                it.type == 'UPDATE' &&
-                it.new?.id == amendmentId
-            }.isEmpty()
+        then: 'one amendment UPDATE carrying the name diff'
+            amendmentUpdates.size() == 1
+            amendmentUpdates[0].old.name == ids.name
+            amendmentUpdates[0].new.name == directName
+            amendmentUpdates[0].new.owner?.id == ids.license
+
+        and: 'the license itself did not change'
+            licenseUpdates.isEmpty()
+    }
+
+    void 'tag changes through PUT /licenses/amendments/{id} emit one UPDATE each'() {
+        given: 'a license carrying one untagged amendment'
+            Map ids = createLicenseWithAmendment('tags')
+            String url = "/licenses/amendments/${ids.amendment}"
+            long snapshotTs = System.currentTimeMillis()
+
+        when: 'we add two tags, then remove them one by one, with the payloads the UI sends'
+            def tagged = doPut(url, [tags: [[value: 'important'], [value: 'urgent']]])
+            ['important', 'urgent'].each { String value ->
+                def tag = (tagged.tags as List).find { it.value == value }
+                doPut(url, [tags: [[id: tag.id, _delete: true]]])
+            }
+            List<Map> updates = updatesSince('amendment', ids.amendment as String, snapshotTs)
+
+        then: 'each PUT produced one UPDATE with its tag diff'
+            updates.collect { [tagValues(it.old), tagValues(it.new)] } == [
+                [[], ['important', 'urgent']],
+                [['important', 'urgent'], ['urgent']],
+                [['urgent'], []]
+            ]
+    }
+
+    void 'direct PUT that changes nothing emits no UPDATE'() {
+        given: 'a license carrying one amendment'
+            Map ids = createLicenseWithAmendment('direct-noop')
+            long snapshotTs = System.currentTimeMillis()
+
+        when: 'we PUT the name it already has'
+            def updated = doPut("/licenses/amendments/${ids.amendment}", [name: ids.name])
+
+        then: 'the request succeeded without an event'
+            updated?.name == ids.name
+            updatesSince('amendment', ids.amendment as String, snapshotTs).isEmpty()
+    }
+
+    void 'direct PUT failing validation emits no UPDATE'() {
+        given: 'a license carrying one amendment'
+            Map ids = createLicenseWithAmendment('direct-invalid')
+            long snapshotTs = System.currentTimeMillis()
+
+        when: 'we PUT a null name'
+            doPut("/licenses/amendments/${ids.amendment}", [name: null])
+
+        then: 'the request is rejected'
+            HttpException e = thrown()
+            e.statusCode == 422
+
+        and: 'no event was published'
+            updatesSince('amendment', ids.amendment as String, snapshotTs).isEmpty()
+    }
+
+    void 'amendment changed through the parent license still emits exactly one UPDATE'() {
+        given: 'a license carrying one amendment'
+            Map ids = createLicenseWithAmendment('nested-once')
+            long snapshotTs = System.currentTimeMillis()
+
+        when: 'we rename the amendment through the license'
+            doPut("/licenses/licenses/${ids.license}", [
+                amendments: [[id: ids.amendment, name: "${ids.name}-renamed".toString()]]
+            ])
+
+        then: 'one UPDATE, not a duplicate'
+            updatesSince('amendment', ids.amendment as String, snapshotTs).size() == 1
+    }
+
+    private Map createLicenseWithAmendment(String label) {
+        String suffix = "${label}-${System.currentTimeMillis()}".toString()
+        def license = doPost('/licenses/licenses', [
+            name     : "kafka-am-${suffix}".toString(),
+            status   : 'Active',
+            type     : 'Local',
+            startDate: '2019-01-01'
+        ])
+        String amendmentName = "amendment-${suffix}".toString()
+        def withAmendment = doPut("/licenses/licenses/${license.id}", [
+            amendments: [[name: amendmentName, status: 'Active', startDate: '2020-01-01']]
+        ])
+        [license: license.id, amendment: (withAmendment.amendments as List)[0].id, name: amendmentName]
+    }
+
+    /** Drains the topic for the full timeout, so the count is exact. */
+    private List<Map> updatesSince(String entity, String id, long since) {
+        pollForEvents(topicFor(entity), Integer.MAX_VALUE, 6_000L).findAll {
+            (it.eventTs as long) >= since && it.type == 'UPDATE' && it.new?.id == id
+        }
+    }
+
+    private static List<String> tagValues(Object snapshot) {
+        (snapshot.tags as List).collect { it.value as String }.sort()
     }
 
     private Map pollForUpdateEvent(String topic, String amendmentId, long timeoutMs = 15_000L) {

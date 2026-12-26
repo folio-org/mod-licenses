@@ -96,7 +96,7 @@ class LicenseSnapshotBuilder {
 
     private static Map licenseOrgRole(LicenseOrgRole r) {
         if (r == null) return null
-        [id: r.id, role: refdata(r.role)]
+        [id: r.id, role: refdata(r.role), note: r.note]
     }
 
     private static Map contact(InternalContact c) {
